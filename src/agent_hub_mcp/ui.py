@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import socket
 import sys
 import tempfile
+import threading
 import time
+import urllib.request
 from importlib import resources
 from pathlib import Path
 from typing import Any
 
-import httpx
 import yaml
 from filelock import FileLock
 from starlette.applications import Starlette
@@ -19,8 +22,8 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
 
+from . import __version__
 from .config import ConfigManager
-from .drivers import AnthropicApiDriver, CliDriver, DriverRegistry, OpenAIApiDriver
 from .memory import (
     ensure_hub_dirs,
     list_project_logs,
@@ -87,15 +90,37 @@ def _save_raw_yaml(config_path: Path, data: dict[str, Any]) -> None:
         config_path.write_text(text, encoding="utf-8")
 
 
-def create_ui_app(config_manager: ConfigManager) -> Starlette:
-    registry = DriverRegistry()
-    registry.register("cli", CliDriver())
-    registry.register("openai_api", OpenAIApiDriver())
-    registry.register("anthropic_api", AnthropicApiDriver())
+def create_ui_app(
+    config_manager: ConfigManager,
+    *,
+    on_shutdown_request: Any = None,
+) -> Starlette:
+    _registry_box: list[Any] = []
+
+    def _get_registry() -> Any:
+        if not _registry_box:
+            from .drivers import AnthropicApiDriver, CliDriver, DriverRegistry, OpenAIApiDriver
+
+            reg = DriverRegistry()
+            reg.register("cli", CliDriver())
+            reg.register("openai_api", OpenAIApiDriver())
+            reg.register("anthropic_api", AnthropicApiDriver())
+            _registry_box.append(reg)
+        return _registry_box[0]
 
     async def index(_request: Request) -> HTMLResponse:
         html_file = resources.files("agent_hub_mcp").joinpath("templates/ui.html")
         return HTMLResponse(html_file.read_text(encoding="utf-8"))
+
+    async def health(_request: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "ok": True,
+                "app": "agent-hub-ui",
+                "version": __version__,
+                "config_path": str(config_manager.config_path),
+            }
+        )
 
     async def get_config(_request: Request) -> JSONResponse:
         cfg = config_manager.config
@@ -225,6 +250,8 @@ def create_ui_app(config_manager: ConfigManager) -> Starlette:
             return JSONResponse({"ok": False, "error": "请先填写 API Key（或先在 .env 中配置）"}, status_code=400)
 
         url = f"{base_url}/models" if base_url.endswith("/v1") else f"{base_url}/v1/models"
+        import httpx
+
         try:
             async with httpx.AsyncClient(timeout=20) as client:
                 resp = await client.get(url, headers={"Authorization": f"Bearer {api_key}"})
@@ -248,7 +275,7 @@ def create_ui_app(config_manager: ConfigManager) -> Starlette:
         agent_cfg = cfg.agents[name]
         start = time.monotonic()
         with tempfile.TemporaryDirectory(prefix="agent-hub-ui-test-") as tmp:
-            res = await registry.execute(
+            res = await _get_registry().execute(
                 agent=agent_cfg,
                 settings=cfg.settings,
                 prompt="Reply with ONLY the word: OK",
@@ -373,14 +400,16 @@ def create_ui_app(config_manager: ConfigManager) -> Starlette:
         )
 
     async def shutdown_server(_request: Request) -> JSONResponse:
-        import threading
-
-        threading.Timer(0.3, lambda: os._exit(0)).start()
+        if callable(on_shutdown_request):
+            threading.Timer(0.2, on_shutdown_request).start()
+        else:
+            threading.Timer(0.2, lambda: os._exit(0)).start()
         return JSONResponse({"ok": True, "message": "Agent Hub UI server stopping..."})
 
     return Starlette(
         routes=[
             Route("/", index),
+            Route("/api/health", health),
             Route("/api/config", get_config),
             Route("/api/agents/{name}", save_agent, methods=["POST"]),
             Route("/api/agents/{name}", delete_agent, methods=["DELETE"]),
@@ -396,12 +425,24 @@ def create_ui_app(config_manager: ConfigManager) -> Starlette:
 
 
 def _is_port_open(host: str, port: int) -> bool:
-    import socket
-
     try:
-        with socket.create_connection((host, port), timeout=0.5):
+        with socket.create_connection((host, port), timeout=0.35):
             return True
     except OSError:
+        return False
+
+
+def _probe_agent_hub_health(host: str, port: int, timeout: float = 0.6) -> bool:
+    """Verify http://host:port/api/health responds with app == 'agent-hub-ui' (bypassing proxies)."""
+    url = f"http://{host}:{port}/api/health"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=timeout) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return data.get("app") == "agent-hub-ui"
+    except Exception:
         return False
 
 
@@ -411,17 +452,77 @@ def run_ui_server(
     host: str = "127.0.0.1",
     port: int = 8766,
     open_browser: bool = True,
+    log_path: Path | None = None,
+    windowless: bool = False,
 ) -> None:
-    import threading
     import webbrowser
     import uvicorn
 
+    t0 = time.monotonic()
     url = f"http://{host}:{port}"
-    if _is_port_open(host, port):
+
+    # Fast path: reuse an already-healthy instance
+    if _probe_agent_hub_health(host, port):
         if open_browser:
             webbrowser.open(url)
         return
-    print(f"[agent-hub-mcp] Local UI running at {url} (config: {config_manager.config_path})", flush=True)
-    if open_browser:
-        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
-    uvicorn.run(create_ui_app(config_manager), host=host, port=port, log_level="warning")
+
+    lock_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "agent-hub"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    startup_lock = FileLock(str(lock_dir / f"ui_{port}.lock"), timeout=10)
+
+    server_ref: list[Any] = []
+
+    def _trigger_exit() -> None:
+        if server_ref:
+            server_ref[0].should_exit = True
+
+    with startup_lock:
+        # Re-check after acquiring lock (handles rapid double-clicks)
+        if _probe_agent_hub_health(host, port):
+            if open_browser:
+                webbrowser.open(url)
+            return
+
+        if _is_port_open(host, port):
+            raise RuntimeError(
+                f"端口 {port} 已被其他程序占用，无法启动 Agent Hub UI。请关闭占用端口的程序或换一个端口（--port）。"
+            )
+
+        app = create_ui_app(config_manager, on_shutdown_request=_trigger_exit)
+        uv_config = uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            log_level="warning",
+            use_colors=False,
+        )
+        server = uvicorn.Server(uv_config)
+        server_ref.append(server)
+
+        def _open_when_ready() -> None:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if server.started and _probe_agent_hub_health(host, port, timeout=0.4):
+                    elapsed = time.monotonic() - t0
+                    print(f"[agent-hub-mcp] UI ready at {url} in {elapsed:.2f}s", flush=True)
+                    if open_browser:
+                        webbrowser.open(url)
+                    return
+                if server.should_exit:
+                    return
+                time.sleep(0.05)
+            print(f"[agent-hub-mcp] UI startup timed out after 15s at {url}", file=sys.stderr, flush=True)
+
+        threading.Thread(target=_open_when_ready, daemon=True).start()
+
+        # Release startup lock once Uvicorn begins serving so subsequent double-clicks don't block
+        # Note: FileLock is released right before server.run() starts; inside _open_when_ready we wait for server.started.
+        pass
+
+    print(
+        f"[agent-hub-mcp] Starting Local UI at {url} (config: {config_manager.config_path}, "
+        f"init: {time.monotonic() - t0:.2f}s)",
+        flush=True,
+    )
+    server.run()

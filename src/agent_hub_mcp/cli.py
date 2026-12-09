@@ -10,7 +10,6 @@ from pathlib import Path
 
 from . import __version__
 from .config import ConfigManager
-from .server import create_server
 
 
 def _default_config_path() -> Path:
@@ -103,9 +102,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
-    # Lightweight subcommand dispatch for `agent-hub-mcp ui`
+    # Lightweight subcommand dispatch for `agent-hub-mcp ui` (avoids importing heavy MCP SDK)
     if raw_argv and raw_argv[0] == "ui":
-        from .ui import run_ui_server
+        import os
+        import traceback
 
         ui_parser = argparse.ArgumentParser(
             prog="agent-hub-mcp ui",
@@ -118,19 +118,47 @@ def main(argv: list[str] | None = None) -> None:
         ui_parser.add_argument("--no-browser", action="store_true", help="Do not auto-open the browser.")
         ui_args = ui_parser.parse_args(raw_argv[1:])
 
-        config_path = Path(ui_args.config) if ui_args.config else _default_config_path()
-        try:
-            config_manager = ConfigManager(config_path=config_path, env_path=ui_args.env_file)
-        except FileNotFoundError as exc:
-            print(f"[agent-hub-mcp] Error: {exc}", file=sys.stderr)
-            sys.exit(1)
+        log_path = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "agent-hub" / "ui.log"
+        windowless = sys.stdout is None or sys.stderr is None
+        if windowless:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_fh = open(log_path, "a", encoding="utf-8", buffering=1)
+            if sys.stdout is None:
+                sys.stdout = log_fh
+            if sys.stderr is None:
+                sys.stderr = log_fh
 
-        run_ui_server(
-            config_manager,
-            host=ui_args.host,
-            port=ui_args.port,
-            open_browser=not ui_args.no_browser,
-        )
+        def _notify_error(msg: str) -> None:
+            print(f"[agent-hub-mcp] Error: {msg}", file=sys.stderr, flush=True)
+            if windowless and os.name == "nt":
+                try:
+                    import ctypes
+                    ctypes.windll.user32.MessageBoxW(
+                        0,
+                        f"{msg}\n\n日志文件：{log_path}",
+                        "Agent Hub MCP 启动失败",
+                        0x10,
+                    )
+                except Exception:
+                    pass
+
+        try:
+            from .ui import run_ui_server
+
+            config_path = Path(ui_args.config) if ui_args.config else _default_config_path()
+            config_manager = ConfigManager(config_path=config_path, env_path=ui_args.env_file)
+            run_ui_server(
+                config_manager,
+                host=ui_args.host,
+                port=ui_args.port,
+                open_browser=not ui_args.no_browser,
+                log_path=log_path,
+                windowless=windowless,
+            )
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            _notify_error(str(exc))
+            sys.exit(1)
         return
 
     # Lightweight subcommand dispatch for `agent-hub-mcp init`
@@ -163,6 +191,8 @@ def main(argv: list[str] | None = None) -> None:
         print(f"[agent-hub-mcp] Error: {exc}", file=sys.stderr)
         print("[agent-hub-mcp] Tip: run `agent-hub-mcp init` to generate starter configs.", file=sys.stderr)
         sys.exit(1)
+
+    from .server import create_server
 
     mcp = create_server(config_manager)
 
