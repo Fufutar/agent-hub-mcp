@@ -1,5 +1,7 @@
 # `agent-hub-mcp`
 
+> 📖 [查看版本更新日志（CHANGELOG.md）](./CHANGELOG.md)
+
 一个轻量、热插拔、双模运行（**Streamable HTTP + stdio**）的本地多 Agent 协同 MCP 枢纽。
 
 让你的 **AGY（Gemini Pro）**、**Codex CLI（ChatGPT Plus）**、**Claude Code** 等订阅制/终端工具（Harness）与 **DeepSeek、GLM、Claude 中转站、Ollama** 等纯 API 模型共享同一个项目大脑——**彻底告别“当 AI 传声筒”和“离异家庭式开发”**。
