@@ -372,6 +372,12 @@ def create_ui_app(config_manager: ConfigManager) -> Starlette:
             }
         )
 
+    async def shutdown_server(_request: Request) -> JSONResponse:
+        import threading
+
+        threading.Timer(0.3, lambda: os._exit(0)).start()
+        return JSONResponse({"ok": True, "message": "Agent Hub UI server stopping..."})
+
     return Starlette(
         routes=[
             Route("/", index),
@@ -384,8 +390,19 @@ def create_ui_app(config_manager: ConfigManager) -> Starlette:
             Route("/api/browse-folder", browse_folder, methods=["POST"]),
             Route("/api/workspace/memory", workspace_memory),
             Route("/api/workspace/file", workspace_file),
+            Route("/api/shutdown", shutdown_server, methods=["POST"]),
         ]
     )
+
+
+def _is_port_open(host: str, port: int) -> bool:
+    import socket
+
+    try:
+        with socket.create_connection((host, port), timeout=0.5):
+            return True
+    except OSError:
+        return False
 
 
 def run_ui_server(
@@ -400,6 +417,10 @@ def run_ui_server(
     import uvicorn
 
     url = f"http://{host}:{port}"
+    if _is_port_open(host, port):
+        if open_browser:
+            webbrowser.open(url)
+        return
     print(f"[agent-hub-mcp] Local UI running at {url} (config: {config_manager.config_path})", flush=True)
     if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
