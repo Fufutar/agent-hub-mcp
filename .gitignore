@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+.env
+agents.yaml
+.agent-hub/
+server.stdout.log
+server.stderr.log
+server.pid
+tests/demo_workspace/

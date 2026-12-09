@@ -1,0 +1,84 @@
+settings:
+  default_timeout_seconds: 300
+  recursion_guard_env: "AGENT_HUB_DEPTH"
+  max_depth: 1
+  default_recent_logs: 5
+  arg_escape_threshold: 4000
+
+agents:
+  # 1) Codex CLI (verified v0.173.0; uses ChatGPT Plus login; --ignore-user-config blocks MCP recursion)
+  codex:
+    driver: cli
+    description: "Codex CLI (ChatGPT Plus 订阅)，擅长核心逻辑重构、算法实现与独立 Code Review"
+    cost_tier: "subscription"
+    best_for: ["code_review", "refactoring", "backend_logic", "debugging"]
+    max_concurrency: 1
+    input_mode: stdin
+    ask_command: ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ignore-user-config", "-"]
+    edit_command: ["codex", "exec", "--approve-for-me", "--skip-git-repo-check", "--ignore-user-config", "-"]
+    resume_ask_command: ["codex", "exec", "resume", "--skip-git-repo-check", "--ignore-user-config", "{session_id}", "-"]
+    resume_edit_command: ["codex", "exec", "resume", "--skip-git-repo-check", "--ignore-user-config", "{session_id}", "-"]
+    model_flag: ["-m", "{model}"]
+    effort_flag: ["-c", "model_reasoning_effort=\"{effort}\""]
+    available_models: []
+
+  # 2) Claude Code CLI (verified v2.1.296; --strict-mcp-config disables MCP loading to prevent HTTP recursion)
+  claude_code:
+    driver: cli
+    description: "Claude Code 自主编程 Harness（沿用本机当前配置的后端），适合多文件开发、自主排查与跑测试"
+    cost_tier: "medium"
+    best_for: ["multi_file_edit", "autonomous_coding", "testing"]
+    max_concurrency: 2
+    input_mode: stdin
+    ask_command: ["claude", "-p", "--strict-mcp-config", "--allowedTools", "Read,Glob,Grep"]
+    edit_command: ["claude", "-p", "--strict-mcp-config", "--dangerously-skip-permissions"]
+    resume_ask_command: ["claude", "-p", "--strict-mcp-config", "--resume", "{session_id}", "--allowedTools", "Read,Glob,Grep"]
+    resume_edit_command: ["claude", "-p", "--strict-mcp-config", "--resume", "{session_id}", "--dangerously-skip-permissions"]
+    model_flag: ["--model", "{model}"]
+
+  # 3) AGY CLI (verified v1.5.22; >4000 chars auto-escapes via temp file)
+  agy:
+    driver: cli
+    description: "Antigravity CLI (Gemini Pro 订阅)，擅长大上下文阅读、规划、联网调研与全栈联调"
+    cost_tier: "subscription"
+    best_for: ["large_codebase", "planning", "research", "fullstack"]
+    max_concurrency: 1
+    input_mode: arg
+    ask_command: ["agy", "--mode", "plan", "-p", "{prompt}"]
+    edit_command: ["agy", "--mode", "auto", "--dangerously-skip-permissions", "-p", "{prompt}"]
+    resume_ask_command: ["agy", "--resume", "{session_id}", "--mode", "plan", "-p", "{prompt}"]
+    resume_edit_command: ["agy", "--resume", "{session_id}", "--mode", "auto", "--dangerously-skip-permissions", "-p", "{prompt}"]
+    model_flag: ["--model", "{model}"]
+    effort_flag: ["--effort", "{effort}"]
+
+  # 4) DeepSeek 纯 API (高并发、低成本、不碰本地文件)
+  deepseek:
+    driver: openai_api
+    description: "DeepSeek 纯 API，极速高并发不碰本地文件，适合写单测、文档、审查片段与批量杂活"
+    cost_tier: "cheap"
+    best_for: ["unit_tests", "docs", "quick_review", "batch_tasks"]
+    base_url: "https://api.deepseek.com/v1"
+    api_key_env: "DEEPSEEK_API_KEY"
+    model: "deepseek-chat"
+    available_models: ["deepseek-chat", "deepseek-reasoner"]
+    max_concurrency: 10
+
+  # 5) 智谱 GLM 热插拔示例（取消注释并在 .env 填入 GLM_API_KEY 即可启用）
+  # glm:
+  #   driver: openai_api
+  #   description: "智谱 GLM 纯 API，适合中文技术文档与长文本分析"
+  #   cost_tier: "cheap"
+  #   base_url: "https://open.bigmodel.cn/api/paas/v4"
+  #   api_key_env: "GLM_API_KEY"
+  #   model: "glm-4-plus"
+  #   max_concurrency: 5
+
+  # 6) Claude 中转站纯 API 示例（取消注释并在 .env 填入地址与密钥即可启用）
+  # claude_api:
+  #   driver: anthropic_api
+  #   description: "Claude 中转站纯 API，适合疑难架构二审与纯文本咨询"
+  #   cost_tier: "expensive"
+  #   base_url_env: "CLAUDE_RELAY_BASE_URL"
+  #   api_key_env: "CLAUDE_RELAY_API_KEY"
+  #   model: "claude-sonnet-4-20250514"
+  #   max_concurrency: 5

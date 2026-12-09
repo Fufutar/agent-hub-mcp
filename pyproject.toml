@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-hub-mcp"
+version = "1.1.0"
+description = "A lightweight, hot-pluggable, dual-mode (Streamable HTTP + stdio) local MCP hub for multi-agent collaboration."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=2.0.0",
+    "pyyaml>=6.0",
+    "httpx>=0.27.0",
+    "filelock>=3.13.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.scripts]
+agent-hub-mcp = "agent_hub_mcp.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+agent_hub_mcp = ["templates/*"]

@@ -1,0 +1,346 @@
+"""Lightweight local Web UI backend (Starlette + Uvicorn) for managing agents.yaml, .env, and viewing .agent-hub/."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import time
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+import httpx
+import yaml
+from filelock import FileLock
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse
+from starlette.routing import Route
+
+from .config import ConfigManager
+from .drivers import AnthropicApiDriver, CliDriver, DriverRegistry, OpenAIApiDriver
+from .memory import ensure_hub_dirs, list_project_logs, read_project_memory, resolve_workdir
+
+
+def _mask_secret(value: str) -> str:
+    if not value:
+        return ""
+    if len(value) <= 8:
+        return "*" * len(value)
+    return f"{value[:4]}...{value[-4:]}"
+
+
+def _read_env_dict(env_path: Path) -> dict[str, str]:
+    result: dict[str, str] = {}
+    if not env_path.exists():
+        return result
+    for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        k, v = stripped.split("=", 1)
+        result[k.strip()] = v.strip().strip('"').strip("'")
+    return result
+
+
+def _upsert_env_key(env_path: Path, key: str, value: str) -> None:
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(str(env_path) + ".lock", timeout=15)
+    with lock:
+        lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines() if env_path.exists() else []
+        updated = False
+        new_lines: list[str] = []
+        for line in lines:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                k = stripped.split("=", 1)[0].strip()
+                if k == key:
+                    new_lines.append(f"{key}={value}")
+                    updated = True
+                    continue
+            new_lines.append(line)
+        if not updated:
+            new_lines.append(f"{key}={value}")
+        env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    os.environ[key] = value
+
+
+def _load_raw_yaml(config_path: Path) -> dict[str, Any]:
+    if not config_path.exists():
+        return {"settings": {}, "agents": {}}
+    return yaml.safe_load(config_path.read_text(encoding="utf-8")) or {"settings": {}, "agents": {}}
+
+
+def _save_raw_yaml(config_path: Path, data: dict[str, Any]) -> None:
+    lock = FileLock(str(config_path) + ".lock", timeout=15)
+    with lock:
+        text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=120)
+        config_path.write_text(text, encoding="utf-8")
+
+
+def create_ui_app(config_manager: ConfigManager) -> Starlette:
+    registry = DriverRegistry()
+    registry.register("cli", CliDriver())
+    registry.register("openai_api", OpenAIApiDriver())
+    registry.register("anthropic_api", AnthropicApiDriver())
+
+    async def index(_request: Request) -> HTMLResponse:
+        html_file = resources.files("agent_hub_mcp").joinpath("templates/ui.html")
+        return HTMLResponse(html_file.read_text(encoding="utf-8"))
+
+    async def get_config(_request: Request) -> JSONResponse:
+        cfg = config_manager.config
+        env_path = config_manager.env_path or (config_manager.config_path.parent / ".env")
+        env_map = _read_env_dict(env_path)
+
+        agents_out: list[dict[str, Any]] = []
+        for name, a in cfg.agents.items():
+            key_val = env_map.get(a.api_key_env, "") or os.environ.get(a.api_key_env, "") if a.api_key_env else ""
+            agents_out.append(
+                {
+                    "name": name,
+                    "driver": a.driver,
+                    "description": a.description,
+                    "cost_tier": a.cost_tier,
+                    "best_for": a.best_for,
+                    "max_concurrency": a.max_concurrency,
+                    "timeout_seconds": a.timeout_seconds,
+                    "input_mode": a.input_mode,
+                    "ask_command": a.ask_command,
+                    "edit_command": a.edit_command,
+                    "resume_ask_command": a.resume_ask_command,
+                    "resume_edit_command": a.resume_edit_command,
+                    "model_flag": a.model_flag,
+                    "effort_flag": a.effort_flag,
+                    "base_url": a.base_url,
+                    "base_url_env": a.base_url_env,
+                    "api_key_env": a.api_key_env,
+                    "has_api_key": bool(key_val),
+                    "masked_api_key": _mask_secret(key_val),
+                    "model": a.model,
+                    "available_models": a.available_models,
+                    "default_effort": a.default_effort,
+                    "effort_options": a.effort_options,
+                }
+            )
+        demo_ws = config_manager.config_path.parent / "tests" / "demo_workspace"
+        return JSONResponse(
+            {
+                "config_path": str(config_manager.config_path),
+                "env_path": str(env_path),
+                "default_workdir": str(demo_ws.resolve()) if demo_ws.exists() else str(config_manager.config_path.parent),
+                "agents": agents_out,
+            }
+        )
+
+    async def save_agent(request: Request) -> JSONResponse:
+        name = request.path_params["name"].strip()
+        if not name:
+            return JSONResponse({"ok": False, "error": "Agent name is required."}, status_code=400)
+
+        body: dict[str, Any] = await request.json()
+        driver = str(body.get("driver", "openai_api")).strip()
+        entry: dict[str, Any] = {
+            "driver": driver,
+            "description": str(body.get("description", "")).strip(),
+            "cost_tier": str(body.get("cost_tier", "medium")).strip() or "medium",
+            "best_for": [s.strip() for s in (body.get("best_for") or []) if str(s).strip()],
+            "max_concurrency": max(1, int(body.get("max_concurrency", 2))),
+        }
+        if body.get("model"):
+            entry["model"] = str(body["model"]).strip()
+        if body.get("available_models"):
+            entry["available_models"] = [str(m).strip() for m in body["available_models"] if str(m).strip()]
+        if body.get("default_effort"):
+            entry["default_effort"] = str(body["default_effort"]).strip()
+        if body.get("effort_options"):
+            entry["effort_options"] = [str(e).strip() for e in body["effort_options"] if str(e).strip()]
+
+        if driver == "cli":
+            entry["input_mode"] = str(body.get("input_mode", "stdin")).strip() or "stdin"
+            entry["ask_command"] = [str(x) for x in (body.get("ask_command") or []) if str(x)]
+            if body.get("edit_command"):
+                entry["edit_command"] = [str(x) for x in body["edit_command"] if str(x)]
+            if body.get("resume_ask_command"):
+                entry["resume_ask_command"] = [str(x) for x in body["resume_ask_command"] if str(x)]
+            if body.get("resume_edit_command"):
+                entry["resume_edit_command"] = [str(x) for x in body["resume_edit_command"] if str(x)]
+            if body.get("model_flag"):
+                entry["model_flag"] = [str(x) for x in body["model_flag"] if str(x)]
+            if body.get("effort_flag"):
+                entry["effort_flag"] = [str(x) for x in body["effort_flag"] if str(x)]
+        else:
+            if body.get("base_url"):
+                entry["base_url"] = str(body["base_url"]).strip()
+            if body.get("base_url_env"):
+                entry["base_url_env"] = str(body["base_url_env"]).strip()
+            api_key_env = str(body.get("api_key_env", "")).strip() or f"{name.upper()}_API_KEY"
+            entry["api_key_env"] = api_key_env
+
+            new_api_key = str(body.get("api_key", "")).strip()
+            if new_api_key:
+                env_path = config_manager.env_path or (config_manager.config_path.parent / ".env")
+                _upsert_env_key(env_path, api_key_env, new_api_key)
+
+        raw = _load_raw_yaml(config_manager.config_path)
+        raw.setdefault("agents", {})[name] = entry
+        _save_raw_yaml(config_manager.config_path, raw)
+        config_manager.reload(force=True)
+        return JSONResponse({"ok": True, "name": name})
+
+    async def delete_agent(request: Request) -> JSONResponse:
+        name = request.path_params["name"].strip()
+        raw = _load_raw_yaml(config_manager.config_path)
+        agents = raw.get("agents") or {}
+        if name not in agents:
+            return JSONResponse({"ok": False, "error": f"Agent '{name}' not found."}, status_code=404)
+        del agents[name]
+        _save_raw_yaml(config_manager.config_path, raw)
+        config_manager.reload(force=True)
+        return JSONResponse({"ok": True, "deleted": name})
+
+    async def fetch_models(request: Request) -> JSONResponse:
+        body: dict[str, Any] = await request.json()
+        base_url = str(body.get("base_url", "")).strip().rstrip("/")
+        api_key = str(body.get("api_key", "")).strip()
+        api_key_env = str(body.get("api_key_env", "")).strip()
+
+        if not api_key and api_key_env:
+            env_path = config_manager.env_path or (config_manager.config_path.parent / ".env")
+            env_map = _read_env_dict(env_path)
+            api_key = env_map.get(api_key_env, "") or os.environ.get(api_key_env, "")
+
+        if not base_url:
+            return JSONResponse({"ok": False, "error": "请先填写 API 请求地址 (base_url)"}, status_code=400)
+        if not api_key:
+            return JSONResponse({"ok": False, "error": "请先填写 API Key（或先在 .env 中配置）"}, status_code=400)
+
+        url = f"{base_url}/models" if base_url.endswith("/v1") else f"{base_url}/v1/models"
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                resp = await client.get(url, headers={"Authorization": f"Bearer {api_key}"})
+                if resp.status_code == 404 and not base_url.endswith("/v1"):
+                    resp = await client.get(f"{base_url}/models", headers={"Authorization": f"Bearer {api_key}"})
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": f"拉取模型失败: {exc}"}, status_code=502)
+
+        models = sorted({str(item["id"]) for item in (data.get("data") or []) if isinstance(item, dict) and item.get("id")})
+        return JSONResponse({"ok": True, "models": models})
+
+    async def test_agent(request: Request) -> JSONResponse:
+        body: dict[str, Any] = await request.json()
+        name = str(body.get("name", "")).strip()
+        cfg = config_manager.reload(force=True)
+        if name not in cfg.agents:
+            return JSONResponse({"ok": False, "error": f"请先保存成员 '{name}' 再测试。"}, status_code=404)
+
+        agent_cfg = cfg.agents[name]
+        start = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="agent-hub-ui-test-") as tmp:
+            res = await registry.execute(
+                agent=agent_cfg,
+                settings=cfg.settings,
+                prompt="Reply with ONLY the word: OK",
+                workdir=Path(tmp).resolve(),
+                mode="ask",
+                model=body.get("model") or None,
+                effort=body.get("effort") or None,
+            )
+        duration = round(time.monotonic() - start, 2)
+        return JSONResponse(
+            {
+                "ok": res.success,
+                "duration_sec": duration,
+                "actual_model": res.actual_model or "(cli default)",
+                "output": res.output[:300],
+                "error": res.error,
+            }
+        )
+
+    async def workspace_memory(request: Request) -> JSONResponse:
+        workdir_str = request.query_params.get("workdir", "").strip()
+        try:
+            workdir = resolve_workdir(workdir_str)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+        mem = read_project_memory(workdir, recent_logs=20)
+        listed = list_project_logs(workdir, limit=50)
+        return JSONResponse(
+            {
+                "ok": True,
+                "workdir": str(workdir),
+                "context": mem["context"],
+                "meetings": listed["meetings"],
+                "logs": listed["logs"],
+            }
+        )
+
+    async def workspace_file(request: Request) -> JSONResponse:
+        workdir_str = request.query_params.get("workdir", "").strip()
+        kind = request.query_params.get("kind", "").strip()
+        filename = request.query_params.get("file", "").strip()
+        try:
+            workdir = resolve_workdir(workdir_str)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+        dirs = ensure_hub_dirs(workdir)
+        if kind == "context":
+            target = dirs["root"] / "CONTEXT.md"
+            content = target.read_text(encoding="utf-8", errors="replace") if target.exists() else "(尚未创建 CONTEXT.md)"
+            return JSONResponse({"ok": True, "title": "CONTEXT.md", "content": content})
+
+        if kind not in ("meetings", "logs") or not filename:
+            return JSONResponse({"ok": False, "error": "Invalid kind or filename."}, status_code=400)
+
+        base_dir = dirs[kind].resolve()
+        target = (base_dir / filename).resolve()
+        try:
+            target.relative_to(base_dir)
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "Path traversal blocked."}, status_code=403)
+        if not target.exists():
+            return JSONResponse({"ok": False, "error": "File not found."}, status_code=404)
+
+        return JSONResponse(
+            {
+                "ok": True,
+                "title": target.name,
+                "path": str(target),
+                "content": target.read_text(encoding="utf-8", errors="replace"),
+            }
+        )
+
+    return Starlette(
+        routes=[
+            Route("/", index),
+            Route("/api/config", get_config),
+            Route("/api/agents/{name}", save_agent, methods=["POST"]),
+            Route("/api/agents/{name}", delete_agent, methods=["DELETE"]),
+            Route("/api/fetch-models", fetch_models, methods=["POST"]),
+            Route("/api/test-agent", test_agent, methods=["POST"]),
+            Route("/api/workspace/memory", workspace_memory),
+            Route("/api/workspace/file", workspace_file),
+        ]
+    )
+
+
+def run_ui_server(
+    config_manager: ConfigManager,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8766,
+    open_browser: bool = True,
+) -> None:
+    import threading
+    import webbrowser
+    import uvicorn
+
+    url = f"http://{host}:{port}"
+    print(f"[agent-hub-mcp] Local UI running at {url} (config: {config_manager.config_path})", flush=True)
+    if open_browser:
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+    uvicorn.run(create_ui_app(config_manager), host=host, port=port, log_level="warning")
