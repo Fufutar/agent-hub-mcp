@@ -90,6 +90,32 @@ def _save_raw_yaml(config_path: Path, data: dict[str, Any]) -> None:
         config_path.write_text(text, encoding="utf-8")
 
 
+def _sync_codex_timeout(timeout_sec: int) -> bool:
+    """If ~/.codex/config.toml has [mcp_servers.agent-hub], sync its tool_timeout_sec."""
+    import re
+    import tomllib
+
+    cfg_path = Path.home() / ".codex" / "config.toml"
+    if not cfg_path.exists():
+        return False
+    lock = FileLock(str(cfg_path) + ".lock", timeout=10)
+    with lock:
+        text = cfg_path.read_text(encoding="utf-8")
+        section_re = re.compile(r"(?ms)(^\[mcp_servers\.agent-hub\]\s*\r?\n)(.*?)(?=^\[|\Z)")
+        m = section_re.search(text)
+        if not m:
+            return False
+        header, body = m.group(1), m.group(2)
+        if re.search(r"(?m)^tool_timeout_sec\s*=", body):
+            new_body = re.sub(r"(?m)^tool_timeout_sec\s*=\s*\d+", f"tool_timeout_sec = {timeout_sec}", body)
+        else:
+            new_body = body.rstrip() + f"\ntool_timeout_sec = {timeout_sec}\n\n"
+        new_text = text[: m.start()] + header + new_body + text[m.end() :]
+        tomllib.loads(new_text)  # validate TOML before writing
+        cfg_path.write_text(new_text, encoding="utf-8")
+    return True
+
+
 def create_ui_app(
     config_manager: ConfigManager,
     *,
@@ -163,7 +189,39 @@ def create_ui_app(
                 "config_path": str(config_manager.config_path),
                 "env_path": str(env_path),
                 "default_workdir": str(demo_ws.resolve()) if demo_ws.exists() else str(config_manager.config_path.parent),
+                "settings": {
+                    "default_timeout_seconds": cfg.settings.default_timeout_seconds,
+                    "default_recent_logs": cfg.settings.default_recent_logs,
+                    "arg_escape_threshold": cfg.settings.arg_escape_threshold,
+                },
                 "agents": agents_out,
+            }
+        )
+
+    async def save_settings(request: Request) -> JSONResponse:
+        body: dict[str, Any] = await request.json()
+        timeout_sec = int(body.get("default_timeout_seconds", 300))
+        if timeout_sec < 30 or timeout_sec > 3600:
+            return JSONResponse(
+                {"ok": False, "error": "超时时间需在 30 ~ 3600 秒之间。"},
+                status_code=400,
+            )
+        raw = _load_raw_yaml(config_manager.config_path)
+        raw.setdefault("settings", {})["default_timeout_seconds"] = timeout_sec
+        _save_raw_yaml(config_manager.config_path, raw)
+        config_manager.reload(force=True)
+
+        codex_synced = False
+        try:
+            codex_synced = _sync_codex_timeout(timeout_sec)
+        except Exception:
+            codex_synced = False
+
+        return JSONResponse(
+            {
+                "ok": True,
+                "default_timeout_seconds": timeout_sec,
+                "codex_synced": codex_synced,
             }
         )
 
@@ -411,6 +469,7 @@ def create_ui_app(
             Route("/", index),
             Route("/api/health", health),
             Route("/api/config", get_config),
+            Route("/api/settings", save_settings, methods=["POST"]),
             Route("/api/agents/{name}", save_agent, methods=["POST"]),
             Route("/api/agents/{name}", delete_agent, methods=["DELETE"]),
             Route("/api/fetch-models", fetch_models, methods=["POST"]),

@@ -221,6 +221,17 @@
       <div class="hint" id="config-paths" style="margin-top:auto; padding-top:10px; border-top:1px solid var(--border);"></div>
     </aside>
     <div class="content">
+      <div class="card" style="padding:12px 18px; display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap;">
+        <div class="inline" style="gap:10px;">
+          <label style="margin:0; white-space:nowrap;">全局任务 / 开会超时（秒）</label>
+          <input id="s-timeout" type="number" min="30" max="3600" value="300" style="width:100px; flex:none;" />
+          <span class="hint" id="s-timeout-min">(5.0 分钟)</span>
+        </div>
+        <div class="inline" style="gap:8px;">
+          <span class="hint">自动同步 agents.yaml 与 Codex tool_timeout_sec</span>
+          <button class="btn" onclick="saveGlobalSettings()">保存超时设置</button>
+        </div>
+      </div>
       <div class="card">
         <div class="grid">
           <div class="field">
@@ -601,6 +612,9 @@ async function loadConfig(selectName = null) {
   const data = await res.json();
   state.agents = data.agents || [];
   state.default_workdir = data.default_workdir || '';
+  const tSec = (data.settings && data.settings.default_timeout_seconds) || 300;
+  document.getElementById('s-timeout').value = tSec;
+  updateTimeoutHint();
   document.getElementById('config-paths').textContent = `YAML: ${data.config_path}\nENV: ${data.env_path}`;
   if (!document.getElementById('m-workdir').value && state.default_workdir) {
     document.getElementById('m-workdir').value = state.default_workdir;
@@ -756,6 +770,28 @@ async function deleteCurrentAgent() {
   document.body.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100vh;color:#94a3b8;font-family:sans-serif;">Agent Hub 本地控制台已安全关闭，你可以直接关闭此标签页。</div>';
 }
 
+function updateTimeoutHint() {
+  const sec = parseInt(document.getElementById('s-timeout').value || '300', 10);
+  document.getElementById('s-timeout-min').textContent = `(${(sec / 60).toFixed(1)} 分钟)`;
+}
+document.getElementById('s-timeout').addEventListener('input', updateTimeoutHint);
+
+async function saveGlobalSettings() {
+  const sec = parseInt(document.getElementById('s-timeout').value || '300', 10);
+  showStatus('info', '正在保存全局超时设置...');
+  const res = await fetch('/api/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ default_timeout_seconds: sec }),
+  });
+  const data = await res.json();
+  if (!data.ok) return showStatus('err', data.error || '保存失败');
+  const syncNote = data.codex_synced
+    ? '，并已同步写入 Codex config.toml（重启 Codex 后生效）'
+    : '';
+  showStatus('ok', `全局任务/开会超时已设为 ${data.default_timeout_seconds} 秒（${(data.default_timeout_seconds / 60).toFixed(1)} 分钟）${syncNote}！`);
+}
+
 loadConfig();
 }
 
@@ -859,6 +895,28 @@ async function stopUiServer() {
   if (!confirm('确定关闭 Agent Hub 本地控制台后台服务吗？')) return;
   try { await fetch('/api/shutdown', { method: 'POST' }); } catch (e) {}
   document.body.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100vh;color:#94a3b8;font-family:sans-serif;">Agent Hub 本地控制台已安全关闭，你可以直接关闭此标签页。</div>';
+}
+
+function updateTimeoutHint() {
+  const sec = parseInt(document.getElementById('s-timeout').value || '300', 10);
+  document.getElementById('s-timeout-min').textContent = `(${(sec / 60).toFixed(1)} 分钟)`;
+}
+document.getElementById('s-timeout').addEventListener('input', updateTimeoutHint);
+
+async function saveGlobalSettings() {
+  const sec = parseInt(document.getElementById('s-timeout').value || '300', 10);
+  showStatus('info', '正在保存全局超时设置...');
+  const res = await fetch('/api/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ default_timeout_seconds: sec }),
+  });
+  const data = await res.json();
+  if (!data.ok) return showStatus('err', data.error || '保存失败');
+  const syncNote = data.codex_synced
+    ? '，并已同步写入 Codex config.toml（重启 Codex 后生效）'
+    : '';
+  showStatus('ok', `全局任务/开会超时已设为 ${data.default_timeout_seconds} 秒（${(data.default_timeout_seconds / 60).toFixed(1)} 分钟）${syncNote}！`);
 }
 
 loadConfig();
