@@ -4,18 +4,31 @@ Set shell = CreateObject("WScript.Shell")
 url = "http://127.0.0.1:8766"
 healthUrl = url & "/api/health"
 
-' Fast hot-path: if Agent Hub UI is already running, open browser immediately (<50ms, no Python launch)
+' Fast hot-path: check /api/health safely (nested If avoids VBScript non-short-circuiting And bug!)
+isRunning = False
 On Error Resume Next
 Set http = CreateObject("MSXML2.ServerXMLHTTP.6.0")
-http.setTimeouts 200, 200, 200, 250
-http.Open "GET", healthUrl, False
-http.Send
-If Err.Number = 0 And http.Status = 200 And InStr(http.responseText, "agent-hub-ui") > 0 Then
-    shell.Run url, 1, False
-    WScript.Quit 0
+If Err.Number = 0 Then
+    http.setTimeouts 200, 200, 200, 250
+    http.Open "GET", healthUrl, False
+    http.Send
+    If Err.Number = 0 Then
+        statusCode = http.Status
+        respBody = http.responseText
+        If Err.Number = 0 Then
+            If statusCode = 200 And InStr(respBody, "agent-hub-ui") > 0 Then
+                isRunning = True
+            End If
+        End If
+    End If
 End If
 Err.Clear
 On Error GoTo 0
+
+If isRunning Then
+    shell.Run url, 1, False
+    WScript.Quit 0
+End If
 
 repoDir = fso.GetParentFolderName(WScript.ScriptFullName)
 pythonw = repoDir & "\.venv\Scripts\pythonw.exe"
