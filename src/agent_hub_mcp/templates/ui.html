@@ -322,10 +322,19 @@
 
   <!-- TAB 2: MEMORY / MEETINGS -->
   <section id="view-memory" class="view">
-    <aside class="sidebar" style="width: 310px;">
+    <aside class="sidebar" style="width: 320px;">
+      <div class="field" style="margin-bottom:0;">
+        <label>最近用过的项目（自动记录）</label>
+        <select id="m-recent" onchange="pickRecentProject()">
+          <option value="">-- 选择最近项目 --</option>
+        </select>
+      </div>
       <div class="field" style="margin-bottom:0;">
         <label>项目根目录（绝对路径）</label>
-        <input id="m-workdir" placeholder="例如: D:\Projects\riscv课设" />
+        <div class="inline">
+          <input id="m-workdir" placeholder="例如: D:\Projects\riscv课设" />
+          <button class="btn" title="浏览本机文件夹" onclick="browseFolder()" style="padding:8px 11px; font-weight:700;">⋯</button>
+        </div>
       </div>
       <button class="btn primary" onclick="loadWorkspace()">加载项目档案室</button>
       <div class="section-title">共享黑板</div>
@@ -355,7 +364,53 @@ function switchTab(tab) {
   document.querySelectorAll('.tab-btn').forEach((b, i) => b.classList.toggle('active', (tab === 'config' && i === 0) || (tab === 'memory' && i === 1)));
   document.getElementById('view-config').classList.toggle('active', tab === 'config');
   document.getElementById('view-memory').classList.toggle('active', tab === 'memory');
-  if (tab === 'memory' && document.getElementById('m-workdir').value) loadWorkspace();
+  if (tab === 'memory') {
+    loadRecentProjects().then(() => {
+      if (document.getElementById('m-workdir').value) loadWorkspace();
+    });
+  }
+}
+
+async function loadRecentProjects() {
+  const res = await fetch('/api/recent-projects');
+  const data = await res.json();
+  const sel = document.getElementById('m-recent');
+  const cur = document.getElementById('m-workdir').value.trim();
+  sel.innerHTML = '<option value="">-- 选择最近项目 --</option>';
+  for (const p of (data.projects || [])) {
+    const opt = document.createElement('option');
+    opt.value = p;
+    const parts = p.split(/[\\/]/).filter(Boolean);
+    const shortName = parts.length ? parts[parts.length - 1] : p;
+    opt.textContent = `${shortName} (${p})`;
+    if (p.toLowerCase() === cur.toLowerCase()) opt.selected = true;
+    sel.appendChild(opt);
+  }
+}
+
+function pickRecentProject() {
+  const val = document.getElementById('m-recent').value;
+  if (!val) return;
+  document.getElementById('m-workdir').value = val;
+  loadWorkspace();
+}
+
+async function browseFolder() {
+  const cur = document.getElementById('m-workdir').value.trim();
+  const res = await fetch('/api/browse-folder', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ initial_dir: cur }),
+  });
+  const data = await res.json();
+  if (!data.ok) {
+    document.getElementById('doc-viewer').textContent = '浏览文件夹失败：' + (data.error || '未知错误');
+    return;
+  }
+  if (data.canceled || !data.path) return;
+  document.getElementById('m-workdir').value = data.path;
+  await loadRecentProjects();
+  await loadWorkspace();
 }
 
 function showStatus(type, msg) {
@@ -604,6 +659,7 @@ async function loadWorkspace() {
   document.getElementById('doc-title').textContent = 'CONTEXT.md（共享黑板）';
   document.getElementById('doc-path').textContent = data.workdir;
   document.getElementById('doc-viewer').textContent = data.context;
+  loadRecentProjects();
 }
 
 async function openDoc(kind, file) {

@@ -13,6 +13,52 @@ from filelock import FileLock
 
 HUB_DIR_NAME = ".agent-hub"
 CONTEXT_FILE_NAME = "CONTEXT.md"
+RECENT_PROJECTS_FILE = Path.home() / ".agent-hub" / "recent_projects.json"
+
+
+def load_recent_projects(limit: int = 20) -> list[str]:
+    """Load recently accessed project directories (newest first, existing dirs only)."""
+    if not RECENT_PROJECTS_FILE.exists():
+        return []
+    lock = FileLock(str(RECENT_PROJECTS_FILE) + ".lock", timeout=10)
+    with lock:
+        try:
+            raw = json.loads(RECENT_PROJECTS_FILE.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return []
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str) and Path(item).exists() and item not in out:
+            out.append(item)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def record_recent_project(workdir: Path, limit: int = 20) -> None:
+    """Record a project workdir in ~/.agent-hub/recent_projects.json for quick UI switching."""
+    try:
+        RECENT_PROJECTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        resolved = str(workdir.resolve())
+        lock = FileLock(str(RECENT_PROJECTS_FILE) + ".lock", timeout=10)
+        with lock:
+            items: list[str] = []
+            if RECENT_PROJECTS_FILE.exists():
+                try:
+                    raw = json.loads(RECENT_PROJECTS_FILE.read_text(encoding="utf-8"))
+                    if isinstance(raw, list):
+                        items = [str(x) for x in raw if isinstance(x, str)]
+                except (json.JSONDecodeError, OSError):
+                    items = []
+            items = [resolved] + [x for x in items if x.lower() != resolved.lower()]
+            RECENT_PROJECTS_FILE.write_text(
+                json.dumps(items[:limit], ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+    except OSError:
+        pass
 
 
 def resolve_workdir(workdir: str) -> Path:
@@ -103,6 +149,7 @@ def write_call_log(
         lines.extend(["", "## Error", "", f"```\n{error.strip()}\n```"])
 
     log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    record_recent_project(workdir)
     return log_path
 
 
@@ -160,6 +207,7 @@ def write_meeting_minutes(
             lines.append("")
 
     meeting_path.write_text("\n".join(lines), encoding="utf-8")
+    record_recent_project(workdir)
     return meeting_path
 
 
@@ -200,6 +248,7 @@ def read_project_memory(workdir: Path, recent_logs: int = 5) -> dict[str, Any]:
         for p in meeting_files[:3]
     ]
 
+    record_recent_project(workdir)
     return {
         "workdir": str(workdir),
         "context_path": str(context_path),

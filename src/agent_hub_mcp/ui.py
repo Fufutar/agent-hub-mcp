@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+import sys
 import tempfile
 import time
 from importlib import resources
@@ -19,7 +21,14 @@ from starlette.routing import Route
 
 from .config import ConfigManager
 from .drivers import AnthropicApiDriver, CliDriver, DriverRegistry, OpenAIApiDriver
-from .memory import ensure_hub_dirs, list_project_logs, read_project_memory, resolve_workdir
+from .memory import (
+    ensure_hub_dirs,
+    list_project_logs,
+    load_recent_projects,
+    read_project_memory,
+    record_recent_project,
+    resolve_workdir,
+)
 
 
 def _mask_secret(value: str) -> str:
@@ -259,6 +268,55 @@ def create_ui_app(config_manager: ConfigManager) -> Starlette:
             }
         )
 
+    async def recent_projects(_request: Request) -> JSONResponse:
+        items = load_recent_projects(limit=20)
+        demo_ws = config_manager.config_path.parent / "tests" / "demo_workspace"
+        if demo_ws.exists():
+            demo_str = str(demo_ws.resolve())
+            if not any(x.lower() == demo_str.lower() for x in items):
+                items.append(demo_str)
+        return JSONResponse({"ok": True, "projects": items})
+
+    async def browse_folder(request: Request) -> JSONResponse:
+        initial_dir = ""
+        try:
+            body = await request.json()
+            initial_dir = str(body.get("initial_dir", "")).strip()
+        except Exception:
+            pass
+
+        script = (
+            "import sys, tkinter as tk; from tkinter import filedialog; "
+            "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+            "init = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None; "
+            "p = filedialog.askdirectory(title='选择项目根目录', initialdir=init); "
+            "print(p or '')"
+        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                script,
+                initial_dir,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_raw, stderr_raw = await asyncio.wait_for(proc.communicate(), timeout=120)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": f"打开文件夹选择器失败: {exc}"}, status_code=500)
+
+        if proc.returncode != 0:
+            err = stderr_raw.decode("utf-8", errors="replace").strip()
+            return JSONResponse({"ok": False, "error": f"文件夹选择器报错: {err}"}, status_code=500)
+
+        chosen = stdout_raw.decode("utf-8", errors="replace").strip()
+        if not chosen:
+            return JSONResponse({"ok": True, "canceled": True, "path": ""})
+
+        resolved = str(Path(chosen).resolve())
+        record_recent_project(Path(resolved))
+        return JSONResponse({"ok": True, "canceled": False, "path": resolved})
+
     async def workspace_memory(request: Request) -> JSONResponse:
         workdir_str = request.query_params.get("workdir", "").strip()
         try:
@@ -322,6 +380,8 @@ def create_ui_app(config_manager: ConfigManager) -> Starlette:
             Route("/api/agents/{name}", delete_agent, methods=["DELETE"]),
             Route("/api/fetch-models", fetch_models, methods=["POST"]),
             Route("/api/test-agent", test_agent, methods=["POST"]),
+            Route("/api/recent-projects", recent_projects),
+            Route("/api/browse-folder", browse_folder, methods=["POST"]),
             Route("/api/workspace/memory", workspace_memory),
             Route("/api/workspace/file", workspace_file),
         ]
