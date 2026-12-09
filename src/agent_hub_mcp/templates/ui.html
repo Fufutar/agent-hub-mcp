@@ -142,13 +142,60 @@
     background: #0f1115;
     border: 1px solid var(--border);
     border-radius: 10px;
-    padding: 18px;
+    padding: 20px 24px;
+    font-size: 14px;
+    line-height: 1.75;
+    min-height: 420px;
+    word-break: break-word;
+  }
+  .doc-viewer.raw {
     white-space: pre-wrap;
     font-family: Consolas, "Microsoft YaHei", monospace;
     font-size: 13px;
     line-height: 1.65;
-    min-height: 420px;
   }
+  .doc-viewer h1, .doc-viewer h2, .doc-viewer h3, .doc-viewer h4 {
+    margin: 18px 0 10px;
+    line-height: 1.35;
+    color: #f8fafc;
+  }
+  .doc-viewer h1 { font-size: 20px; border-bottom: 1px solid var(--border); padding-bottom: 8px; margin-top: 0; }
+  .doc-viewer h2 { font-size: 17px; border-bottom: 1px solid #232834; padding-bottom: 6px; }
+  .doc-viewer h3 { font-size: 15px; color: #93c5fd; }
+  .doc-viewer p { margin: 8px 0; }
+  .doc-viewer ul, .doc-viewer ol { margin: 8px 0; padding-left: 22px; }
+  .doc-viewer li { margin: 4px 0; }
+  .doc-viewer hr { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
+  .doc-viewer blockquote {
+    margin: 10px 0;
+    padding: 8px 14px;
+    border-left: 3px solid var(--accent);
+    background: #161b24;
+    color: #cbd5e1;
+    border-radius: 0 6px 6px 0;
+  }
+  .doc-viewer code {
+    font-family: Consolas, monospace;
+    font-size: 12.5px;
+    background: #1e2430;
+    color: #fbbf24;
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .doc-viewer pre {
+    background: #141821;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    overflow-x: auto;
+    margin: 10px 0;
+  }
+  .doc-viewer pre code { background: none; color: #e2e8f0; padding: 0; font-size: 12.5px; }
+  .doc-viewer table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 13px; }
+  .doc-viewer th, .doc-viewer td { border: 1px solid var(--border); padding: 7px 10px; text-align: left; }
+  .doc-viewer th { background: #191f2a; color: #f1f5f9; }
+  .doc-viewer a { color: #60a5fa; text-decoration: none; }
+  .doc-viewer a:hover { text-decoration: underline; }
   .section-title { font-size: 12px; color: var(--muted); margin: 10px 0 4px; text-transform: uppercase; letter-spacing: 0.5px; }
 </style>
 </head>
@@ -348,17 +395,140 @@
       <div id="m-logs"></div>
     </aside>
     <div class="content">
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
-        <strong id="doc-title">选择左侧文件查看内容</strong>
-        <span class="hint" id="doc-path"></span>
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:12px;">
+        <div style="min-width:0;">
+          <strong id="doc-title">选择左侧文件查看内容</strong>
+          <div class="hint" id="doc-path" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></div>
+        </div>
+        <button id="md-toggle-btn" class="btn" onclick="toggleMdView()" style="white-space:nowrap;">切换源码</button>
       </div>
-      <div id="doc-viewer" class="doc-viewer">在左侧输入项目路径并点击「加载项目档案室」，即可查看该项目的共享黑板、AI 讨论会议纪要与干活日志。</div>
+      <div id="doc-viewer" class="doc-viewer">在左侧选择最近项目或点击 ⋯ 浏览本机目录，即可查看该项目的共享黑板、AI 讨论会议纪要与干活日志。</div>
     </div>
   </section>
 </main>
 
 <script>
-let state = { agents: [], selected: null, default_workdir: '' };
+let state = { agents: [], selected: null, default_workdir: '', docRaw: '', mdRendered: true };
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function inlineMd(text) {
+  let s = escapeHtml(text);
+  s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  return s;
+}
+
+function renderMarkdown(md) {
+  const lines = String(md || '').replace(/\r\n/g, '\n').split('\n');
+  let html = '';
+  let inCode = false;
+  let codeBuf = [];
+  let inUl = false;
+  let inOl = false;
+
+  const closeLists = () => {
+    if (inUl) { html += '</ul>'; inUl = false; }
+    if (inOl) { html += '</ol>'; inOl = false; }
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim().startsWith('```')) {
+      closeLists();
+      if (!inCode) {
+        inCode = true;
+        codeBuf = [];
+      } else {
+        html += `<pre><code>${escapeHtml(codeBuf.join('\n'))}</code></pre>`;
+        inCode = false;
+      }
+      continue;
+    }
+    if (inCode) { codeBuf.push(line); continue; }
+
+    // Markdown table
+    if (line.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+      closeLists();
+      const parseRow = r => r.trim().replace(/^\||\|$/g, '').split('|').map(c => inlineMd(c.trim()));
+      const headers = parseRow(line);
+      html += '<table><thead><tr>' + headers.map(h => `<th>${h}</th>`).join('') + '</tr></thead><tbody>';
+      i += 2;
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim() !== '') {
+        const cols = parseRow(lines[i]);
+        html += '<tr>' + cols.map(c => `<td>${c}</td>`).join('') + '</tr>';
+        i++;
+      }
+      html += '</tbody></table>';
+      i--;
+      continue;
+    }
+
+    const trimmed = line.trim();
+    if (!trimmed) { closeLists(); continue; }
+    if (/^(-{3,}|\*{3,})$/.test(trimmed)) { closeLists(); html += '<hr />'; continue; }
+
+    const hMatch = trimmed.match(/^(#{1,4})\s+(.*)$/);
+    if (hMatch) {
+      closeLists();
+      const lvl = hMatch[1].length;
+      html += `<h${lvl}>${inlineMd(hMatch[2])}</h${lvl}>`;
+      continue;
+    }
+
+    if (trimmed.startsWith('>')) {
+      closeLists();
+      html += `<blockquote>${inlineMd(trimmed.replace(/^>\s?/, ''))}</blockquote>`;
+      continue;
+    }
+
+    const ulMatch = line.match(/^\s*[-*+]\s+(.*)$/);
+    if (ulMatch) {
+      if (inOl) { html += '</ol>'; inOl = false; }
+      if (!inUl) { html += '<ul>'; inUl = true; }
+      html += `<li>${inlineMd(ulMatch[1])}</li>`;
+      continue;
+    }
+
+    const olMatch = line.match(/^\s*\d+\.\s+(.*)$/);
+    if (olMatch) {
+      if (inUl) { html += '</ul>'; inUl = false; }
+      if (!inOl) { html += '<ol>'; inOl = true; }
+      html += `<li>${inlineMd(olMatch[1])}</li>`;
+      continue;
+    }
+
+    closeLists();
+    html += `<p>${inlineMd(line)}</p>`;
+  }
+
+  closeLists();
+  if (inCode) html += `<pre><code>${escapeHtml(codeBuf.join('\n'))}</code></pre>`;
+  return html;
+}
+
+function renderDocViewer() {
+  const el = document.getElementById('doc-viewer');
+  const btn = document.getElementById('md-toggle-btn');
+  if (state.mdRendered) {
+    el.classList.remove('raw');
+    el.innerHTML = renderMarkdown(state.docRaw);
+    btn.textContent = '查看源码';
+  } else {
+    el.classList.add('raw');
+    el.textContent = state.docRaw;
+    btn.textContent = 'Markdown 渲染';
+  }
+}
+
+function toggleMdView() {
+  state.mdRendered = !state.mdRendered;
+  if (state.docRaw) renderDocViewer();
+}
 
 function switchTab(tab) {
   document.querySelectorAll('.tab-btn').forEach((b, i) => b.classList.toggle('active', (tab === 'config' && i === 0) || (tab === 'memory' && i === 1)));
@@ -658,7 +828,8 @@ async function loadWorkspace() {
   }
   document.getElementById('doc-title').textContent = 'CONTEXT.md（共享黑板）';
   document.getElementById('doc-path').textContent = data.workdir;
-  document.getElementById('doc-viewer').textContent = data.context;
+  state.docRaw = data.context || '';
+  renderDocViewer();
   loadRecentProjects();
 }
 
@@ -667,12 +838,14 @@ async function openDoc(kind, file) {
   const res = await fetch(`/api/workspace/file?workdir=${encodeURIComponent(wd)}&kind=${encodeURIComponent(kind)}&file=${encodeURIComponent(file)}`);
   const data = await res.json();
   if (!data.ok) {
-    document.getElementById('doc-viewer').textContent = '读取失败：' + data.error;
+    state.docRaw = '读取失败：' + data.error;
+    renderDocViewer();
     return;
   }
   document.getElementById('doc-title').textContent = data.title;
   document.getElementById('doc-path').textContent = data.path || wd;
-  document.getElementById('doc-viewer').textContent = data.content;
+  state.docRaw = data.content || '';
+  renderDocViewer();
 }
 
 loadConfig();
