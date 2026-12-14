@@ -196,6 +196,29 @@
   .doc-viewer th { background: #191f2a; color: #f1f5f9; }
   .doc-viewer a { color: #60a5fa; text-decoration: none; }
   .doc-viewer a:hover { text-decoration: underline; }
+  .session-bar {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    margin-bottom: 12px;
+    border-radius: 10px;
+    background: #172033;
+    border: 1px solid #2b4170;
+  }
+  .session-bar.show { display: flex; }
+  .session-id-code {
+    font-family: Consolas, monospace;
+    font-size: 12.5px;
+    color: #93c5fd;
+    background: #0f172a;
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid #1e3a5f;
+    user-select: all;
+  }
   .section-title { font-size: 12px; color: var(--muted); margin: 10px 0 4px; text-transform: uppercase; letter-spacing: 0.5px; }
 </style>
 </head>
@@ -414,13 +437,32 @@
         </div>
         <button id="md-toggle-btn" class="btn" onclick="toggleMdView()" style="white-space:nowrap;">切换源码</button>
       </div>
+      <div id="session-bar" class="session-bar">
+        <div class="inline" style="gap:8px; flex-wrap:wrap;">
+          <span style="font-size:12px; color:#cbd5e1; font-weight:600;">Session ID</span>
+          <span id="session-id-text" class="session-id-code"></span>
+          <span id="session-copy-hint" class="hint" style="color:#86efac;"></span>
+        </div>
+        <div class="inline" style="gap:8px;">
+          <button class="btn" style="padding:5px 10px; font-size:12px;" onclick="copySessionId()">复制 ID</button>
+          <button id="btn-copy-resume" class="btn" style="padding:5px 10px; font-size:12px;" onclick="copyResumeCmd()">复制续聊命令</button>
+          <button id="btn-live-session" class="btn primary" style="padding:5px 10px; font-size:12px;" onclick="toggleLiveSession()">查看实时完整对话（含终端私聊）</button>
+        </div>
+      </div>
       <div id="doc-viewer" class="doc-viewer">在左侧选择最近项目或点击 ⋯ 浏览本机目录，即可查看该项目的共享黑板、AI 讨论会议纪要与干活日志。</div>
     </div>
   </section>
 </main>
 
 <script>
-let state = { agents: [], selected: null, default_workdir: '', docRaw: '', mdRendered: true };
+let state = {
+  agents: [],
+  selected: null,
+  default_workdir: '',
+  docRaw: '',
+  mdRendered: true,
+  activeSession: null, // { id, agent, resumeCmd, origTitle, origPath, origRaw, viewingLive }
+};
 
 function escapeHtml(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -842,6 +884,73 @@ async function testCurrentAgent() {
   }
 }
 
+function hideSessionBar() {
+  state.activeSession = null;
+  document.getElementById('session-bar').classList.remove('show');
+  document.getElementById('session-copy-hint').textContent = '';
+}
+
+function showSessionBar(sid, agent, resumeCmd, origTitle, origPath, origRaw) {
+  state.activeSession = {
+    id: sid,
+    agent: agent || '',
+    resumeCmd: resumeCmd || '',
+    origTitle,
+    origPath,
+    origRaw,
+    viewingLive: false,
+  };
+  document.getElementById('session-id-text').textContent = sid;
+  document.getElementById('session-copy-hint').textContent = '';
+  document.getElementById('btn-copy-resume').style.display = resumeCmd ? 'inline-block' : 'none';
+  document.getElementById('btn-live-session').textContent = '查看实时完整对话（含终端私聊）';
+  document.getElementById('session-bar').classList.add('show');
+}
+
+async function copySessionId() {
+  if (!state.activeSession) return;
+  await navigator.clipboard.writeText(state.activeSession.id);
+  document.getElementById('session-copy-hint').textContent = '已复制 Session ID';
+}
+
+async function copyResumeCmd() {
+  if (!state.activeSession || !state.activeSession.resumeCmd) return;
+  await navigator.clipboard.writeText(state.activeSession.resumeCmd);
+  document.getElementById('session-copy-hint').textContent = '已复制续聊命令';
+}
+
+async function toggleLiveSession() {
+  if (!state.activeSession) return;
+  const s = state.activeSession;
+  const btn = document.getElementById('btn-live-session');
+  if (s.viewingLive) {
+    s.viewingLive = false;
+    document.getElementById('doc-title').textContent = s.origTitle;
+    document.getElementById('doc-path').textContent = s.origPath;
+    state.docRaw = s.origRaw;
+    btn.textContent = '查看实时完整对话（含终端私聊）';
+    renderDocViewer();
+    return;
+  }
+  btn.textContent = '读取本地会话中...';
+  const wd = document.getElementById('m-workdir').value.trim();
+  const res = await fetch(
+    `/api/session/read?session_id=${encodeURIComponent(s.id)}&agent=${encodeURIComponent(s.agent)}&workdir=${encodeURIComponent(wd)}&last_n=30`
+  );
+  const data = await res.json();
+  if (!data.ok) {
+    btn.textContent = '查看实时完整对话（含终端私聊）';
+    document.getElementById('session-copy-hint').textContent = data.error || '读取失败';
+    return;
+  }
+  s.viewingLive = true;
+  document.getElementById('doc-title').textContent = `实时完整对话（${data.source} · 共 ${data.total_messages} 条）`;
+  document.getElementById('doc-path').textContent = data.session_path || '';
+  state.docRaw = data.markdown || '';
+  btn.textContent = '返回原日志';
+  renderDocViewer();
+}
+
 async function loadWorkspace() {
   const wd = document.getElementById('m-workdir').value.trim();
   if (!wd) return;
@@ -869,6 +978,7 @@ async function loadWorkspace() {
     d.onclick = () => openDoc('logs', item.file);
     lBox.appendChild(d);
   }
+  hideSessionBar();
   document.getElementById('doc-title').textContent = 'CONTEXT.md（共享黑板）';
   document.getElementById('doc-path').textContent = data.workdir;
   state.docRaw = data.context || '';
@@ -881,6 +991,7 @@ async function openDoc(kind, file) {
   const res = await fetch(`/api/workspace/file?workdir=${encodeURIComponent(wd)}&kind=${encodeURIComponent(kind)}&file=${encodeURIComponent(file)}`);
   const data = await res.json();
   if (!data.ok) {
+    hideSessionBar();
     state.docRaw = '读取失败：' + data.error;
     renderDocViewer();
     return;
@@ -888,6 +999,11 @@ async function openDoc(kind, file) {
   document.getElementById('doc-title').textContent = data.title;
   document.getElementById('doc-path').textContent = data.path || wd;
   state.docRaw = data.content || '';
+  if (data.session_id) {
+    showSessionBar(data.session_id, data.target_agent, data.resume_cmd, data.title, data.path || wd, state.docRaw);
+  } else {
+    hideSessionBar();
+  }
   renderDocViewer();
 }
 

@@ -14,6 +14,7 @@ from .discuss import run_discussion
 from .drivers import AnthropicApiDriver, CliDriver, DriverRegistry, OpenAIApiDriver
 from .memory import (
     list_project_logs,
+    read_agent_session,
     read_project_memory,
     resolve_workdir,
     update_project_context,
@@ -254,11 +255,14 @@ def create_server(config_manager: ConfigManager) -> MCPServer:
     @mcp.tool()
     async def project_memory(
         workdir: str,
-        action: Literal["read", "update_context", "append_context", "list_logs"] = "read",
+        action: Literal["read", "update_context", "append_context", "list_logs", "read_session"] = "read",
         content: str | None = None,
         recent_logs: int | None = None,
+        session_id: str | None = None,
+        agent: str | None = None,
+        last_n: int = 20,
     ) -> dict[str, Any]:
-        """Read or update the shared project blackboard (<workdir>/.agent-hub/) for seamless AI handoffs.
+        """Read/update shared project memory or inspect a live local CLI/API session transcript (0 tokens).
 
         Args:
             workdir: REQUIRED absolute path to the project root directory.
@@ -267,8 +271,13 @@ def create_server(config_manager: ConfigManager) -> MCPServer:
                 - "update_context": Overwrites CONTEXT.md with `content`.
                 - "append_context": Appends `content` to CONTEXT.md.
                 - "list_logs": Lists recent call logs and meeting minutes files.
+                - "read_session": Reads the latest messages directly from a local Codex/Claude/API session JSONL
+                  by `session_id` (0 tokens; sees follow-up messages the user chatted directly in CLI!).
             content: Markdown text required when action is "update_context" or "append_context".
             recent_logs: Number of recent log previews to include when action is "read".
+            session_id: Required when action is "read_session".
+            agent: Optional hint ("codex", "claude_code", "deepseek", or auto) for "read_session".
+            last_n: Number of most recent messages to return when action is "read_session" (default: 20).
         """
         try:
             resolved_workdir = resolve_workdir(workdir)
@@ -294,6 +303,18 @@ def create_server(config_manager: ConfigManager) -> MCPServer:
         if action == "list_logs":
             data = list_project_logs(resolved_workdir)
             return {"success": True, **data}
+
+        if action == "read_session":
+            if not session_id or not session_id.strip():
+                return {"success": False, "error": "`session_id` is required when action='read_session'."}
+            data = read_agent_session(
+                session_id=session_id,
+                workdir=resolved_workdir,
+                agent=agent,
+                last_n=last_n,
+            )
+            ok = bool(data.pop("ok", False))
+            return {"success": ok, **data}
 
         return {"success": False, "error": f"Unknown action: {action}"}
 

@@ -321,3 +321,207 @@ def append_session_messages(
             for msg in new_messages:
                 fh.write(json.dumps(msg, ensure_ascii=False) + "\n")
     return session_file
+
+
+def extract_log_metadata(log_text: str) -> dict[str, str]:
+    """Extract Target Agent and Session ID from a Markdown call log."""
+    meta: dict[str, str] = {"agent": "", "session_id": ""}
+    m_agent = re.search(r"-\s+\*\*Target Agent\*\*:\s*`([^`]+)`", log_text)
+    if m_agent:
+        meta["agent"] = m_agent.group(1).strip()
+    m_sid = re.search(r"-\s+\*\*Session ID\*\*:\s*`([^`]+)`", log_text)
+    if m_sid:
+        sid = m_sid.group(1).strip()
+        if sid and sid.lower() != "none":
+            meta["session_id"] = sid
+    return meta
+
+
+def _extract_text_from_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                btype = str(block.get("type", ""))
+                if btype in ("text", "input_text", "output_text", ""):
+                    txt = block.get("text")
+                    if isinstance(txt, str) and txt.strip():
+                        parts.append(txt.strip())
+        return "\n".join(parts).strip()
+    return ""
+
+
+def _parse_codex_jsonl(path: Path) -> list[dict[str, str]]:
+    messages: list[dict[str, str]] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if d.get("type") != "response_item":
+            continue
+        payload = d.get("payload")
+        if not isinstance(payload, dict) or payload.get("type") != "message":
+            continue
+        role = payload.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        text = _extract_text_from_content(payload.get("content"))
+        if not text:
+            continue
+        # Skip Codex internal XML context wrappers injected as user turns
+        if role == "user" and text.startswith(("<environment_context>", "<permissions ", "<AGENTS.md")):
+            continue
+        messages.append(
+            {
+                "role": role,
+                "timestamp": str(d.get("timestamp", "")),
+                "content": text,
+            }
+        )
+    return messages
+
+
+def _parse_claude_jsonl(path: Path) -> list[dict[str, str]]:
+    messages: list[dict[str, str]] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        dtype = d.get("type")
+        if dtype not in ("user", "assistant"):
+            continue
+        msg = d.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else d.get("content")
+        text = _extract_text_from_content(content)
+        if not text:
+            continue
+        messages.append(
+            {
+                "role": dtype,
+                "timestamp": str(d.get("timestamp", "")),
+                "content": text,
+            }
+        )
+    return messages
+
+
+def _parse_api_jsonl(path: Path) -> list[dict[str, str]]:
+    messages: list[dict[str, str]] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        role = d.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        text = _extract_text_from_content(d.get("content"))
+        if text:
+            messages.append({"role": role, "timestamp": "", "content": text})
+    return messages
+
+
+def read_agent_session(
+    session_id: str,
+    *,
+    workdir: Path | None = None,
+    agent: str | None = None,
+    last_n: int = 20,
+) -> dict[str, Any]:
+    """Read live user/assistant transcript from local Codex, Claude Code, or API session JSONL (0 tokens)."""
+    sid = (session_id or "").strip()
+    if not sid or sid.lower() == "none":
+        return {"ok": False, "error": "`session_id` is required."}
+    # Basic safety against wildcard/path injection
+    if any(ch in sid for ch in ("/", "\\", "..", "*", "?")):
+        return {"ok": False, "error": f"Invalid `session_id`: '{sid}'."}
+
+    candidates: list[tuple[str, Path]] = []
+    hint = (agent or "").strip().lower()
+
+    # 1) Project-local API sessions
+    if workdir is not None and hint in ("", "auto", "deepseek", "glm", "claude_api", "openai_api", "anthropic_api"):
+        api_dir = workdir / HUB_DIR_NAME / "sessions"
+        if api_dir.exists():
+            for p in api_dir.glob(f"*{sid}*.jsonl"):
+                candidates.append(("api", p))
+
+    # 2) Local Codex CLI sessions (~/.codex/sessions)
+    if hint in ("", "auto", "codex"):
+        codex_dir = Path.home() / ".codex" / "sessions"
+        if codex_dir.exists():
+            matches = sorted(
+                codex_dir.rglob(f"*{sid}*.jsonl"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for p in matches:
+                candidates.append(("codex", p))
+
+    # 3) Local Claude Code sessions (~/.claude/projects)
+    if hint in ("", "auto", "claude", "claude_code"):
+        claude_dir = Path.home() / ".claude" / "projects"
+        if claude_dir.exists():
+            matches = sorted(
+                claude_dir.rglob(f"*{sid}*.jsonl"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for p in matches:
+                candidates.append(("claude_code", p))
+
+    if not candidates:
+        return {
+            "ok": False,
+            "error": f"No local session file found for session_id='{sid}' (searched API/Codex/Claude local stores).",
+        }
+
+    source_kind, session_path = candidates[0]
+    if source_kind == "codex":
+        all_msgs = _parse_codex_jsonl(session_path)
+    elif source_kind == "claude_code":
+        all_msgs = _parse_claude_jsonl(session_path)
+    else:
+        all_msgs = _parse_api_jsonl(session_path)
+
+    total = len(all_msgs)
+    sliced = all_msgs[-max(1, last_n) :] if last_n > 0 else all_msgs
+
+    # Format clean Markdown transcript for both brains and UI viewer
+    md_lines = [
+        f"# 实时会话记录（`{source_kind}` · `{sid}`）",
+        "",
+        f"- **来源文件**: `{session_path}`",
+        f"- **总消息数**: `{total}`（当前展示最近 `{len(sliced)}` 条）",
+        "",
+    ]
+    for idx, m in enumerate(sliced, start=max(1, total - len(sliced) + 1)):
+        role_label = "👤 User" if m["role"] == "user" else f"🤖 {source_kind}"
+        ts_part = f" · `{m['timestamp'][:19]}`" if m.get("timestamp") else ""
+        md_lines.extend([f"---", "", f"### #{idx} {role_label}{ts_part}", "", m["content"], ""])
+
+    return {
+        "ok": True,
+        "source": source_kind,
+        "session_id": sid,
+        "session_path": str(session_path),
+        "total_messages": total,
+        "returned_messages": len(sliced),
+        "messages": sliced,
+        "markdown": "\n".join(md_lines),
+    }

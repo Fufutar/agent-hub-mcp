@@ -26,8 +26,10 @@ from . import __version__
 from .config import ConfigManager
 from .memory import (
     ensure_hub_dirs,
+    extract_log_metadata,
     list_project_logs,
     load_recent_projects,
+    read_agent_session,
     read_project_memory,
     record_recent_project,
     resolve_workdir,
@@ -448,14 +450,47 @@ def create_ui_app(
         if not target.exists():
             return JSONResponse({"ok": False, "error": "File not found."}, status_code=404)
 
+        content = target.read_text(encoding="utf-8", errors="replace")
+        meta = extract_log_metadata(content) if kind == "logs" else {"agent": "", "session_id": ""}
+        sid = meta["session_id"]
+        target_agent = meta["agent"]
+        resume_cmd = ""
+        if sid:
+            if target_agent == "codex":
+                resume_cmd = f"codex resume {sid}"
+            elif target_agent == "claude_code":
+                resume_cmd = f"claude --resume {sid}"
+            elif target_agent == "agy":
+                resume_cmd = f"agy --resume {sid}"
+
         return JSONResponse(
             {
                 "ok": True,
                 "title": target.name,
                 "path": str(target),
-                "content": target.read_text(encoding="utf-8", errors="replace"),
+                "content": content,
+                "session_id": sid,
+                "target_agent": target_agent,
+                "resume_cmd": resume_cmd,
             }
         )
+
+    async def read_session_api(request: Request) -> JSONResponse:
+        sid = request.query_params.get("session_id", "").strip()
+        agent = request.query_params.get("agent", "").strip() or None
+        workdir_str = request.query_params.get("workdir", "").strip()
+        last_n = int(request.query_params.get("last_n", "30") or "30")
+
+        wd: Path | None = None
+        if workdir_str:
+            try:
+                wd = resolve_workdir(workdir_str)
+            except ValueError:
+                wd = None
+
+        data = read_agent_session(session_id=sid, workdir=wd, agent=agent, last_n=last_n)
+        status = 200 if data.get("ok") else 404
+        return JSONResponse(data, status_code=status)
 
     async def shutdown_server(_request: Request) -> JSONResponse:
         if callable(on_shutdown_request):
@@ -478,6 +513,7 @@ def create_ui_app(
             Route("/api/browse-folder", browse_folder, methods=["POST"]),
             Route("/api/workspace/memory", workspace_memory),
             Route("/api/workspace/file", workspace_file),
+            Route("/api/session/read", read_session_api),
             Route("/api/shutdown", shutdown_server, methods=["POST"]),
         ]
     )

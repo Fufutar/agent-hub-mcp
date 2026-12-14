@@ -4,6 +4,14 @@
 
 ---
 
+## [v1.2.0] - 2026-12-14
+
+### 新增功能（Added）
+* **零 Token 实时读取本机 CLI/API 会话（`project_memory(action="read_session")`）**：支持按 `session_id` 直接解析本机 Codex (`~/.codex/sessions/`)、Claude Code (`~/.claude/projects/`) 与项目纯 API (`.agent-hub/sessions/`) 的 `.jsonl` 原始对话记录，自动过滤系统提示词和工具噪音，让大脑 0 Token 秒看你在终端里与 Codex/Claude 单独续聊的最新内容。
+* **本地控制台日志顶部 Session ID 快捷栏**：在「项目档案室」点开任意干活日志时，若包含 `session_id`，顶部自动弹出高亮 Session ID 栏，支持一键 **「复制 ID」**、一键 **「复制续聊命令」**（如 `codex resume <id>`）以及一键 **「查看实时完整对话（含终端私聊）」**。
+
+---
+
 ## [v1.1.2] - 2026-12-14
 
 ### 修复（Fixed）
