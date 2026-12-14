@@ -14,10 +14,10 @@ agents:
     best_for: ["code_review", "refactoring", "backend_logic", "debugging"]
     max_concurrency: 1
     input_mode: stdin
-    ask_command: ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ignore-user-config", "-"]
-    edit_command: ["codex", "exec", "--approve-for-me", "--skip-git-repo-check", "--ignore-user-config", "-"]
-    resume_ask_command: ["codex", "exec", "resume", "--skip-git-repo-check", "--ignore-user-config", "{session_id}", "-"]
-    resume_edit_command: ["codex", "exec", "resume", "--skip-git-repo-check", "--ignore-user-config", "{session_id}", "-"]
+    ask_command: ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "-c", "mcp_servers.agent-hub.enabled=false", "-"]
+    edit_command: ["codex", "exec", "--approve-for-me", "--skip-git-repo-check", "-c", "mcp_servers.agent-hub.enabled=false", "-"]
+    resume_ask_command: ["codex", "exec", "resume", "--skip-git-repo-check", "-c", "mcp_servers.agent-hub.enabled=false", "{session_id}", "-"]
+    resume_edit_command: ["codex", "exec", "resume", "--skip-git-repo-check", "-c", "mcp_servers.agent-hub.enabled=false", "{session_id}", "-"]
     model_flag: ["-m", "{model}"]
     effort_flag: ["-c", "model_reasoning_effort=\"{effort}\""]
     available_models: []

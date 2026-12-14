@@ -4,6 +4,13 @@
 
 ---
 
+## [v1.1.2] - 2026-12-14
+
+### 修复（Fixed）
+* **修复 Codex 自定义 `model_provider`（如 CCS 中转）被忽略的问题**：将 Codex 命令模板中的 `--ignore-user-config` 替换为精准防套娃参数 `-c mcp_servers.agent-hub.enabled=false`，在严格阻止递归调用的同时完整保留用户 `~/.codex/config.toml` 中的 `model_provider` 与新模型（如 `gpt-6.3-astra`）配置。
+
+---
+
 ## [v1.1.1] - 2026-12-09
 
 ### 新增功能（Added）
